@@ -82,11 +82,12 @@ def forms(library: steam.Library, items: list[steam.Item]) -> str:
     return ", ".join(f"{n} × {form}" for form, n in counts.items()) or "none"
 
 
-def inspect(library: steam.Library) -> tuple[list[steam.Item], list[steam.Item]]:
+def inspect(library: steam.Library, reason: str) -> tuple[list[steam.Item], list[steam.Item]]:
     print("\nWhat Steam's files show (safe to share: no account or server details, but it may name a game)")
     shots, clips = library.screenshots(), library.clips()
-    accounts = [p for p in library.user.parent.iterdir() if p.name.isdigit() and p.name != "0"]
-    print(f"Reading 1 of {len(accounts)} Steam accounts on this device")
+    print(f"Reading 1 of {len(steam.accounts(library.steam))} Steam accounts on this device ({reason})")
+    if not shots and not clips:
+        print("This account has no screenshots or clips. If that's wrong, pick another with --account.")
 
     clock, lines = pick_clock(clips)
     print(f"\n1. Clip folder time: {len(clips)} clips")
@@ -409,18 +410,22 @@ def main() -> int:
     parser.add_argument("action", choices=["inspect", "import"])
     parser.add_argument("--screenshot", metavar="NAME", help="filename to import (default: the newest)")
     parser.add_argument("--clip", metavar="NAME", help="clip folder to import (default: the newest)")
-    parser.add_argument("--account", help="Steam account ID, a folder name in userdata (default: signed in last)")
+    parser.add_argument("--account", help="Steam account ID, one of the numbered folders in userdata (default: signed in last)")
     parser.add_argument("--temp", default="/var/tmp", help="where to build the MP4 (default: %(default)s)")
     options = parser.parse_args()
 
     if not (root := steam.find_steam(Path.home())):
         raise Stop("Steam wasn't found in this user's home folder.")
-    account = options.account or steam.current_account(root)
-    if not account or not (root / "userdata" / account).is_dir():
-        raise Stop("Couldn't tell which Steam account is signed in. Pass --account with a folder name from "
-                   f"{root / 'userdata'}")
+    known = steam.accounts(root)
+    if options.account:
+        account, reason = Path(options.account).name, "chosen with --account"
+    else:
+        account, reason = steam.current_account(root)
+    if account not in known:
+        problem = "That isn't a Steam account" if options.account else "Couldn't tell which Steam account is signed in"
+        raise Stop(f"{problem}. Pass --account with one of these numbers: {', '.join(known) or 'none found'}")
     library = steam.Library(root, account)
-    shots, clips = inspect(library)
+    shots, clips = inspect(library, reason)
     if options.action == "inspect":
         return 0
     if not sys.stdin.isatty():

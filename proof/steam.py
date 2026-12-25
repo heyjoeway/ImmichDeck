@@ -151,13 +151,32 @@ def find_steam(home: Path) -> Path | None:
     return None
 
 
-def current_account(steam: Path) -> str | None:
-    """The account ID that was signed in most recently."""
-    users = dig(read_vdf(steam / "config/loginusers.vdf"), "users")
-    for steam_id, user in users.items():
-        if isinstance(user, dict) and user.get("mostrecent") == "1":
-            return str(int(steam_id) - STEAM_ID_BASE)
-    return None
+def accounts(steam: Path) -> list[str]:
+    """The IDs of every Steam account that has been used on this device."""
+    return sorted(p.name for p in (steam / "userdata").iterdir()
+                  if p.is_dir() and p.name.isdigit() and p.name != "0")
+
+
+def current_account(steam: Path) -> tuple[str | None, str]:
+    """Returns (the account ID that was signed in last, how that was worked out)."""
+    known = accounts(steam)
+    users = {str(int(steam_id) - STEAM_ID_BASE): user
+             for steam_id, user in dig(read_vdf(steam / "config/loginusers.vdf"), "users").items()
+             if steam_id.isdigit() and isinstance(user, dict)}
+    for account, user in users.items():
+        if user.get("mostrecent") == "1" and account in known:
+            return account, "marked as most recent in loginusers.vdf"
+    if len(known) == 1:
+        return known[0], "the only account on this device"
+
+    def last_used(account):
+        try:
+            return (steam / "userdata" / account / "config/localconfig.vdf").stat().st_mtime
+        except OSError:
+            return 0
+    if known and last_used(newest := max(known, key=last_used)):
+        return newest, "its settings changed last"
+    return None, ""
 
 
 class Library:
