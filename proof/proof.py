@@ -79,27 +79,37 @@ def spread(seconds: list[float]) -> str:
 
 def forms(library: steam.Library, items: list[steam.Item]) -> str:
     counts = Counter(library.id_form(i.game_id)[0] for i in {i.game_id: i for i in items}.values())
-    return ", ".join(f"{n} × {form}" for form, n in counts.items()) or "none"
+    return ", ".join(f"{n} {'game' if n == 1 else 'games'} using {form}" for form, n in counts.items()) or "none"
 
 
 def inspect(library: steam.Library, reason: str) -> tuple[list[steam.Item], list[steam.Item]]:
-    print("\nWhat Steam's files show (safe to share: no account or server details, but it may name a game)")
+    print("\nWhat Steam's files show (safe to share: no account or server details, but it names your games)")
     shots, clips = library.screenshots(), library.clips()
     print(f"Reading 1 of {len(steam.accounts(library.steam))} Steam accounts on this device ({reason})")
     if not shots and not clips:
         print("This account has no screenshots or clips. If that's wrong, pick another with --account.")
 
     clock, lines = pick_clock(clips)
-    print(f"\n1. Clip folder time: {len(clips)} clips")
-    for line in lines:
-        print(f"   {line}")
     for clip in clips:
         read = steam.as_utc if clock == "UTC" else steam.as_local
         clip.taken = read("".join(steam.CLIP.match(clip.path.name).group(2, 3))).astimezone()
 
+    print(f"\nFound {len(shots)} screenshots and {len(clips)} clips:")
+    for item in shots + clips:
+        length = steam.clip_facts(item.path).length if item.kind == "clip" else None
+        print(f"   {item.kind:<10}  {show_time(item.taken)}  {library.game_name(item.game_id)}"
+              + (f", {length:.0f}s" if length else "") + f"  ({item.path.name})")
+    if skipped := library.skipped():
+        print("Not included:")
+        for note in skipped:
+            print(f"   {note}")
+    print(f"\n1. Clip folder time: {len(clips)} clips")
+    for line in lines:
+        print(f"   {line}")
+
     print(f"\n2. Screenshot dates: {len(shots)} screenshots")
-    for name, group in (("Steam games", [s for s in shots if library.id_form(s.game_id)[0] == "Steam game"]),
-                        ("Non-Steam games", [s for s in shots if library.id_form(s.game_id)[0] != "Steam game"])):
+    for name, group in (("Steam games", [s for s in shots if library.id_form(s.game_id)[0] == "a Steam app ID"]),
+                        ("Non-Steam games", [s for s in shots if library.id_form(s.game_id)[0] != "a Steam app ID"])):
         missing = Counter(s.note for s in group if s.note)
         print(f"   {name}: {len(group) - missing.total()} of {len(group)} have a creation time"
               + "".join(f", {n} {note}" for note, n in missing.items()))
@@ -119,8 +129,8 @@ def inspect(library: steam.Library, reason: str) -> tuple[list[steam.Item], list
     print("\n4. Game IDs")
     print(f"   Screenshots: {forms(library, shots)}")
     print(f"   Clips:       {forms(library, clips)}")
-    shared = {library.game_name(s.game_id) for s in shots if library.id_form(s.game_id)[0] != "Steam game"} \
-        & {library.game_name(c.game_id) for c in clips if library.id_form(c.game_id)[0] != "Steam game"}
+    shared = {library.game_name(s.game_id) for s in shots if library.id_form(s.game_id)[0] != "a Steam app ID"} \
+        & {library.game_name(c.game_id) for c in clips if library.id_form(c.game_id)[0] != "a Steam app ID"}
     print(f"   Non-Steam games with both kinds: {len(shared)}")
     for name in sorted(shared)[:3]:
         ids = {kind: next(i.game_id for i in items if library.game_name(i.game_id) == name)
@@ -367,7 +377,7 @@ def run_import(library: steam.Library, shots, clips, options):
             item.game = library.game_name(item.game_id)
         items = [(shot, shot.path), (clip, prepare_clip(clip, Path(temp)))]
 
-        print("\nReady to import into Immich:")
+        print("\nReady to import into Immich (only these two, this is a test):")
         for item, path in items:
             print(f"  {item.kind}: {item.game}, {show_time(item.taken)}, {path.stat().st_size / 1e6:.1f} MB")
         try:

@@ -218,16 +218,16 @@ class Library:
         """Returns (how the ID is written, shortcut name). Steam writes shortcut IDs 3 ways."""
         number = int(game_id)
         if number in self.shortcuts:
-            return "shortcut, 32-bit app ID", self.shortcuts[number]
+            return "a shortcut's 32-bit app ID", self.shortcuts[number]
         if number >> 32:
             name = self.shortcuts.get(number >> 32, "")
-            return "shortcut, 64-bit game ID", name
+            return "a shortcut's 64-bit game ID", name
         for app_id, name in self.shortcuts.items():
             if number > 0xFFFF and app_id & 0xFFFFFF == number:
-                return "shortcut, cut to 24 bits", name
+                return "a shortcut ID cut to 24 bits", name
         if number >> 31:
-            return "shortcut, 32-bit app ID", ""  # high bit set, but no longer in Steam
-        return "Steam game", ""
+            return "a shortcut's 32-bit app ID", ""  # high bit set, but no longer in Steam
+        return "a Steam app ID", ""
 
     def game_name(self, game_id: str) -> str:
         if name := self.id_form(game_id)[1]:
@@ -273,6 +273,19 @@ class Library:
         items = [Item("clip", path, m[1]) for path in folder.glob("clip_*")
                  if (m := CLIP.match(path.name)) and any(path.glob("video/*/session.mpd"))]
         return sorted(items, key=lambda i: CLIP.match(i.path.name).group(2, 3), reverse=True)
+
+    def skipped(self) -> list[str]:
+        """What screenshots() and clips() leave out, so that nothing is dropped silently."""
+        folder = self.recording_folder()[0]
+        clips = {c.path for c in self.clips()}
+        shots = {s.path for s in self.screenshots()}
+        notes = [f"clip folder {p.name}: " + ("no session.mpd" if CLIP.match(p.name) else "unknown name")
+                 for p in sorted(folder.glob("clips/*")) if p.is_dir() and p not in clips]
+        notes += [f"screenshot file {p.name}: unknown name or type"
+                  for p in sorted(self.user.glob("760/remote/*/screenshots/*")) if p.is_file() and p not in shots]
+        if unsaved := sum(p.is_dir() for p in folder.glob("video/*")):
+            notes.append(f"{unsaved} background or manual recordings that weren't saved as clips (out of scope)")
+        return notes
 
 
 def clip_facts(clip: Path) -> ClipFacts:
