@@ -8,7 +8,6 @@ Steam's files are only ever read. The password is asked for in this terminal and
 shown, logged or saved. The API key it's swapped for is deleted from Immich at the end.
 """
 import argparse
-import hashlib
 import re
 import shutil
 import socket
@@ -16,15 +15,17 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from getpass import getpass
 from pathlib import Path
-from xml.sax.saxutils import escape
 
-import steam
-from immich import PERMISSIONS, Immich, ImmichError
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "py_modules"))
+
+import facts
+from immichdeck import steam
+from immichdeck.immich import PERMISSIONS, Immich, ImmichError, KeyProblem, Unreachable
+from immichdeck.media import MediaError, make_mp4, sha1, sidecar, tag
 
 
 class Stop(Exception):
@@ -37,7 +38,7 @@ def show_time(when: datetime) -> str:
 
 # --- Steam -------------------------------------------------------------------------------
 
-def pick_clock(clips: list[steam.Item]) -> tuple[str, list[str]]:
+def pick_clock(clips: list[steam.Item]) -> list[str]:
     """Works out whether clip folder names use UTC or local time, and which moment they mark.
 
     Each clip's own metadata has a Unix time. Whichever reading of the folder name lands
@@ -45,18 +46,18 @@ def pick_clock(clips: list[steam.Item]) -> tuple[str, list[str]]:
     """
     votes, sources, from_start, from_end, same_zone = Counter(), Counter(), [], [], 0
     for clip in clips:
-        facts = steam.clip_facts(clip.path)
-        utc, local = steam.as_utc(facts.stamp).timestamp(), steam.as_local(facts.stamp).timestamp()
+        found = facts.clip_facts(clip.path)
+        utc, local = steam.as_utc(found.stamp).timestamp(), steam.as_local(found.stamp).timestamp()
         if abs(utc - local) < 60:
             same_zone += 1
             continue
-        known = facts.end or facts.changed
+        known = found.end or found.changed
         clock, stamp = ("UTC", utc) if abs(utc - known) < abs(local - known) else ("local", local)
         votes[clock] += 1
-        sources["clip.pb" if facts.end else "file times"] += 1
-        if facts.end:
-            from_start.append(stamp - facts.start)
-            from_end.append(stamp - facts.end)
+        sources["clip.pb" if found.end else "file times"] += 1
+        if found.end:
+            from_start.append(stamp - found.start)
+            from_end.append(stamp - found.end)
 
     lines = [f"Folder time fits UTC for {votes['UTC']} clips and local time for {votes['local']}"
              + (f" (judged by {', '.join(f'{k}: {v}' for k, v in sources.items())})" if votes else "")]
@@ -65,11 +66,11 @@ def pick_clock(clips: list[steam.Item]) -> tuple[str, list[str]]:
     if from_start:
         lines.append(f"Folder time minus clip start: {spread(from_start)}")
         lines.append(f"Folder time minus clip end:   {spread(from_end)}")
-    stamps = [pair for clip in clips for pair in steam.timeline_clock(clip.path)]
+    stamps = [pair for clip in clips for pair in facts.timeline_clock(clip.path)]
     if stamps:
         matches = sum(abs(steam.as_utc(stamp).timestamp() - unix) < 5 for stamp, unix in stamps)
         lines.append(f"Timeline filenames match UTC for {matches} of {len(stamps)}")
-    return ("local" if votes["local"] > votes["UTC"] else "UTC"), lines
+    return lines
 
 
 def spread(seconds: list[float]) -> str:
@@ -85,19 +86,15 @@ def forms(library: steam.Library, items: list[steam.Item]) -> str:
 def inspect(library: steam.Library, reason: str) -> tuple[list[steam.Item], list[steam.Item]]:
     print("\nWhat Steam's files show (safe to share: no account or server details, but it names your games)")
     shots, clips = library.screenshots(), library.clips()
-    print(f"Reading 1 of {len(steam.accounts(library.steam))} Steam accounts on this device ({reason})")
+    print(f"Reading 1 of {len(facts.accounts(library.steam))} Steam accounts on this device ({reason})")
     if not shots and not clips:
         print("This account has no screenshots or clips. If that's wrong, pick another with --account.")
 
-    clock, lines = pick_clock(clips)
-    for clip in clips:
-        read = steam.as_utc if clock == "UTC" else steam.as_local
-        clip.taken = read("".join(steam.CLIP.match(clip.path.name).group(2, 3))).astimezone()
-
+    lines = pick_clock(clips)
     print(f"\nFound {len(shots)} screenshots and {len(clips)} clips:")
     for item in shots + clips:
-        length = steam.clip_facts(item.path).length if item.kind == "clip" else None
-        print(f"   {item.kind:<10}  {show_time(item.taken)}  {library.game_name(item.game_id)}"
+        length = facts.clip_facts(item.path).length if item.kind == "clip" else None
+        print(f"   {item.kind:<10}  {show_time(item.taken)}  {item.game}"
               + (f", {length:.0f}s" if length else "") + f"  ({item.path.name})")
     if skipped := library.skipped():
         print("Not included:")
@@ -106,6 +103,16 @@ def inspect(library: steam.Library, reason: str) -> tuple[list[steam.Item], list
     print(f"\n1. Clip folder time: {len(clips)} clips")
     for line in lines:
         print(f"   {line}")
+
+    damaged = 0
+    for clip in clips:
+        try:
+            for session in steam.sessions(clip.path):
+                steam.stream_files(session)
+        except ValueError as error:
+            damaged += 1
+            print(f"   Damaged: {clip.path.name}, {error}")
+    print(f"   Damage check: {len(clips) - damaged} of {len(clips)} are whole")
 
     print(f"\n2. Screenshot dates: {len(shots)} screenshots")
     for name, group in (("Steam games", [s for s in shots if library.id_form(s.game_id)[0] == "a Steam app ID"]),
@@ -150,47 +157,6 @@ def ffmpeg_version() -> str | None:
     return f"{path}, {first.removeprefix('ffmpeg version ').split(' Copyright')[0]}"
 
 
-def ffmpeg(*arguments):
-    result = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *map(str, arguments)],
-                            capture_output=True, text=True)
-    if result.returncode:
-        raise Stop(f"ffmpeg failed: {result.stderr.strip()[-500:]}")
-
-
-def make_mp4(clip: Path, taken: datetime, folder: Path) -> Path:
-    """Repackages a clip as one MP4 without re-encoding. Writes only inside `folder`."""
-    date = ["-metadata", f"creation_time={taken.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"]
-    # bitexact leaves ffmpeg's version out of the file.
-    output = ["-c", "copy", "-fflags", "+bitexact", *date, "-movflags", "+faststart"]
-    parts = []
-    for n, session in enumerate(steam.sessions(clip)):
-        inputs, maps = [], []
-        for i, files in enumerate(steam.stream_files(session)):
-            stream = folder / f"{n}-{i}.m4s"
-            steam.join_stream(files, stream)
-            inputs += ["-i", stream]
-            maps += ["-map", i]
-        part = folder / f"part{n}.mp4"
-        # Clips are cut from longer recordings, so their streams start at different non-zero
-        # times. copyts keeps that difference, which keeps sound and picture in step.
-        ffmpeg("-copyts", *inputs, *maps, "-avoid_negative_ts", "make_zero", *output, part)
-        parts.append(part)
-        for i in range(len(maps) // 2):
-            (folder / f"{n}-{i}.m4s").unlink()
-    if len(parts) == 1:
-        return parts[0]
-    playlist = folder / "parts.txt"
-    playlist.write_text("".join(f"file '{p.name}'\n" for p in parts))
-    joined = folder / "joined.mp4"
-    ffmpeg("-f", "concat", "-i", playlist, "-map", "0", *output, joined)
-    return joined
-
-
-def sha1(path: Path) -> str:
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha1").hexdigest()
-
-
 def prepare_clip(clip: steam.Item, folder: Path) -> Path:
     size = sum(p.stat().st_size for p in clip.path.rglob("*.m4s"))
     free = shutil.disk_usage(folder).free
@@ -201,13 +167,13 @@ def prepare_clip(clip: steam.Item, folder: Path) -> Path:
         (folder / name).mkdir()
         started = time.monotonic()
         try:
-            made.append(make_mp4(clip.path, clip.taken, folder / name))
-        except ValueError as error:
-            raise Stop(f"The clip is damaged: {error}. Nothing was uploaded.") from None
+            made.append(make_mp4(clip, folder / name))
+        except MediaError as error:
+            raise Stop(f"{error} Nothing was uploaded.") from None
         seconds = time.monotonic() - started
     same = sha1(made[0]) == sha1(made[1])
     print(f"\n6. Repackaged the clip twice: {'identical files' if same else 'DIFFERENT files'}")
-    length = steam.clip_facts(clip.path).length
+    length = facts.clip_facts(clip.path).length
     print(f"   {made[0].stat().st_size / 1e6:.0f} MB in {seconds:.1f}s, {len(steam.sessions(clip.path))} session(s), "
           f"MP4 is {duration(made[0]):.1f}s" + (f", Steam says {length:.1f}s" if length else ""))
     return made[0]
@@ -221,31 +187,6 @@ def duration(path: Path) -> float:
 
 # --- Immich ------------------------------------------------------------------------------
 
-def sidecar(item: steam.Item) -> str:
-    """The XMP file that gives Immich the date, tag and description."""
-    def clean(text):
-        return escape(re.sub(r"[\x00-\x1f]", "", text))
-    # Immich splits tags at every slash, so one in a game's name would make an extra level.
-    tag, name = clean(f"Steam/{item.game.replace('/', '-')}"), clean(item.game)
-    return f"""<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
-<x:xmpmeta xmlns:x="adobe:ns:meta/">
- <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-  <rdf:Description rdf:about=""
-    xmlns:exif="http://ns.adobe.com/exif/1.0/"
-    xmlns:tiff="http://ns.adobe.com/tiff/1.0/"
-    xmlns:dc="http://purl.org/dc/elements/1.1/"
-    xmlns:digiKam="http://www.digikam.org/ns/1.0/"
-    exif:DateTimeOriginal="{item.taken.isoformat(timespec='seconds')}">
-   <dc:description><rdf:Alt><rdf:li xml:lang="x-default">{name}</rdf:li></rdf:Alt></dc:description>
-   <tiff:ImageDescription><rdf:Alt><rdf:li xml:lang="x-default">{name}</rdf:li></rdf:Alt></tiff:ImageDescription>
-   <digiKam:TagsList><rdf:Seq><rdf:li>{tag}</rdf:li></rdf:Seq></digiKam:TagsList>
-  </rdf:Description>
- </rdf:RDF>
-</x:xmpmeta>
-<?xpacket end="w"?>
-"""
-
-
 def ask(question: str) -> str:
     return input(question).strip()
 
@@ -256,20 +197,20 @@ def sign_in(server: Immich) -> tuple[str, str]:
     The session is kept in memory so the key can be deleted at the end. The plugin will end
     the session here instead and keep the key.
     """
-    if not server.json("GET", "/server/features")["passwordLogin"]:
+    if not server.call("GET", "/server/features")["passwordLogin"]:
         raise Stop("This server has password sign-in turned off, so this script can't sign in.")
-    if not server.encrypted:
+    if not server.base.startswith("https://"):
         print("This address uses plain HTTP, so your password would cross the network unencrypted.")
         if ask("Send it anyway? [y/N] ").lower() != "y":
             raise Stop("Nothing was sent.")
     email = ask("Immich email: ")
     try:
-        login = server.json("POST", "/auth/login", {"email": email, "password": getpass("Immich password (hidden): ")})
-    except ImmichError as error:
-        raise Stop("Immich didn't accept that email and password." if error.status == 401 else str(error)) from None
+        login = server.call("POST", "/auth/login", {"email": email, "password": getpass("Immich password (hidden): ")})
+    except KeyProblem:
+        raise Stop("Immich didn't accept that email and password.") from None
     session = {"Authorization": f"Bearer {login['accessToken']}"}
     server.session = session
-    key = server.json("POST", "/api-keys", {
+    key = server.call("POST", "/api-keys", {
         "name": f"ImmichDeck proof {socket.gethostname()}", "permissions": PERMISSIONS}, auth=session)
     server.auth = {"x-api-key": key["secret"]}
     return login["userId"], key["id"]
@@ -281,15 +222,15 @@ def sign_out(server: Immich, key_id: str | None):
         return
     try:
         if key_id:
-            server.json("DELETE", f"/api-keys/{key_id}", auth=session)
-        server.json("POST", "/auth/logout", auth=session)
+            server.call("DELETE", f"/api-keys/{key_id}", auth=session)
+        server.call("POST", "/auth/logout", auth=session)
         print("\nDeleted the temporary API key and signed out.")
-    except (ImmichError, OSError) as error:
+    except (ImmichError, Unreachable) as error:
         print(f"\nCouldn't clean up ({error}). In Immich, delete the API key that starts with \"ImmichDeck proof\".")
 
 
 def pick_albums(server: Immich) -> list[dict]:
-    albums = sorted(server.json("GET", "/albums"), key=lambda a: a["albumName"].lower())
+    albums = sorted(server.call("GET", "/albums"), key=lambda a: a["albumName"].lower())
     if not albums:
         raise Stop("There are no albums in Immich. Create one there first, then run this again.")
     print("\nAlbums:")
@@ -307,29 +248,25 @@ def import_items(server: Immich, owner: str, items, albums) -> tuple[set[str], d
     existing, uploads, ids = server.find("steam_", owner), set(), {}
     for item, path in items:
         if match := existing.get(item.filename):
-            state = "in Immich's trash" if match["isTrashed"] else "already in Immich"
+            state = "in Immich's trash" if match["trashed"] else "already in Immich"
             print(f"   {item.filename}: {state}, not uploaded")
             ids[item.filename] = match["id"]
             continue
-        taken = item.taken.isoformat(timespec="seconds")
-        result = server.upload(path, item.filename, taken, sidecar(item), sha1(path))
+        result = server.upload(path, item.filename, item.taken.isoformat(timespec="seconds"), sidecar(item), sha1(path))
         ids[item.filename] = result["id"]
         if result["status"] != "created":
             print(f"   {item.filename}: Immich already has this exact file, not uploaded")
             continue
         uploads.add(item.filename)
         print(f"   {item.filename}: uploaded")
-        added = server.json("PUT", "/albums/assets", {"albumIds": [a["id"] for a in albums], "assetIds": [result["id"]]})
-        if not added["success"]:
-            print(f"   Couldn't add it to the album: {added.get('error')}")
+        server.add_to_albums(result["id"], [a["id"] for a in albums])
     return uploads, ids
 
 
 def check(server: Immich, item: steam.Item, asset_id: str, albums, uploaded: bool) -> bool:
     """Waits for Immich to process an item, then compares it with what Steam says."""
-    tag = f"Steam/{item.game.replace('/', '-')}"
     for _ in range(60):
-        asset = server.json("GET", f"/assets/{asset_id}")
+        asset = server.call("GET", f"/assets/{asset_id}")
         exif = asset.get("exifInfo") or {}
         # Tags are written last.
         if exif.get("dateTimeOriginal") and asset.get("tags"):
@@ -339,12 +276,12 @@ def check(server: Immich, item: steam.Item, asset_id: str, albums, uploaded: boo
     date = date and datetime.fromisoformat(date)
     local = datetime.fromisoformat(asset["localDateTime"]).replace(tzinfo=None)
     tags = [t["value"] for t in asset.get("tags", [])]
-    inside = {a["id"] for a in server.json("GET", f"/albums?assetId={asset_id}")}
+    inside = {a["id"] for a in server.call("GET", f"/albums?assetId={asset_id}")}
     results = [
         ("Date", date == item.taken.replace(microsecond=0), date and show_time(date.astimezone(item.taken.tzinfo))),
         ("Shown as", local == item.taken.replace(tzinfo=None, microsecond=0), local),
         ("Time zone", zone_offset(exif.get("timeZone")) == item.taken.utcoffset(), exif.get("timeZone")),
-        ("Tag", tags == [tag], ", ".join(tags)),
+        ("Tag", tags == [tag(item)], ", ".join(tags)),
         ("Description", exif.get("description") == item.game, exif.get("description")),
     ]
     in_albums = {a["id"] for a in albums} <= inside
@@ -373,20 +310,14 @@ def run_import(library: steam.Library, shots, clips, options):
         raise Stop("ffmpeg wasn't found, so the clip can't be repackaged.")
     # /tmp is kept in memory on many systems, which is too small for clips.
     with tempfile.TemporaryDirectory(prefix="immichdeck-", dir=options.temp) as temp:
-        for item in (shot, clip):
-            item.game = library.game_name(item.game_id)
         items = [(shot, shot.path), (clip, prepare_clip(clip, Path(temp)))]
 
         print("\nReady to import into Immich (only these two, this is a test):")
         for item, path in items:
             print(f"  {item.kind}: {item.game}, {show_time(item.taken)}, {path.stat().st_size / 1e6:.1f} MB")
-        try:
-            server = Immich(ask("\nImmich address, such as https://photos.example.com: "))
-        except (urllib.error.URLError, OSError, ValueError, KeyError) as error:
-            raise Stop(f"Couldn't reach Immich there: {getattr(error, 'reason', error)}") from None
-        version = server.version
+        server, version = Immich.connect(ask("\nImmich address, such as https://photos.example.com: "))
         print(f"Immich {version['major']}.{version['minor']}.{version['patch']}, "
-              f"{'HTTPS' if server.encrypted else 'plain HTTP'}")
+              f"{'HTTPS' if server.base.startswith("https://") else 'plain HTTP'}")
         if version["major"] != 3:
             print("Warning: this has only been written for Immich 3.")
 
@@ -426,11 +357,11 @@ def main() -> int:
 
     if not (root := steam.find_steam(Path.home())):
         raise Stop("Steam wasn't found in this user's home folder.")
-    known = steam.accounts(root)
+    known = facts.accounts(root)
     if options.account:
         account, reason = Path(options.account).name, "chosen with --account"
     else:
-        account, reason = steam.current_account(root)
+        account, reason = facts.current_account(root)
     if account not in known:
         problem = "That isn't a Steam account" if options.account else "Couldn't tell which Steam account is signed in"
         raise Stop(f"{problem}. Pass --account with one of these numbers: {', '.join(known) or 'none found'}")
@@ -446,7 +377,7 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (Stop, ImmichError) as error:
+    except (Stop, ImmichError, Unreachable) as error:
         sys.exit(f"\nStopped: {error}")
     except KeyboardInterrupt:
         sys.exit("\nStopped.")

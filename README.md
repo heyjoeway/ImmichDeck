@@ -3,8 +3,29 @@
 A Decky plugin that will import Steam screenshots and saved clips into
 [Immich](https://immich.app), with the date they have in Steam and no duplicates.
 
-There is no plugin yet. This is milestone 1, a script that tests the design by importing one
-screenshot and one clip.
+It can't be installed yet. The backend is done (scanning, statuses, history, queue and
+retries), but there's no interface to control it. A proof script imports one screenshot and
+one clip.
+
+## The code
+
+| File | What it does |
+| --- | --- |
+| `main.py` | What the interface can call |
+| `py_modules/immichdeck/engine.py` | The worker: scans, checks Immich and imports, one thing at a time |
+| `py_modules/immichdeck/account.py` | One Steam account's setup, history and import rules |
+| `py_modules/immichdeck/steam.py`, `appinfo.py` | Read Steam's files |
+| `py_modules/immichdeck/media.py` | Turns clips into MP4s and writes the sidecar |
+| `py_modules/immichdeck/immich.py` | Talks to Immich |
+
+## Running the tests
+
+They use sample Steam folders and a stand-in Immich server, so they touch nothing of yours.
+They need Python 3.11 or newer. Without ffmpeg, the clip tests are skipped.
+
+```bash
+python3 -m unittest
+```
 
 ## Running the proof
 
@@ -15,7 +36,7 @@ Immich 3 server, and at least one album in Immich.
 python3 proof/proof.py inspect
 ```
 
-This only reads Steam's files and prints what it finds.
+This only reads Steam's files and prints what it finds, including any damaged clips.
 
 ```bash
 python3 proof/proof.py import

@@ -1,19 +1,22 @@
 """Reads Steam's screenshots and clips. Opens files for reading only, never changes any.
 
-join_stream() and the shortcut IDs in read_shortcuts() are adapted from DeckClip
+stream_files(), join_stream() and the shortcut IDs in read_shortcuts() are adapted from DeckClip
 (https://github.com/lreyes9065/deck-clip), MIT, Copyright (c) 2026 Luis Reyes.
 See THIRD_PARTY_NOTICES.md.
 """
-import json
 import re
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import appinfo
+
 STEAM_ID_BASE = 76561197960265728
-SCREENSHOT = re.compile(r"^(\d{14})_\d+\.(jpe?g|png|webp|avif)$", re.I)
+SCREENSHOT = re.compile(r"^(\d{14})_\d+\.")
+IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".avif", ".jxl", ".bmp"}
 CLIP = re.compile(r"^clip_(\d+)_(\d{8})_(\d{6})")
+_cache = {}
 
 
 def parse_vdf(text: str) -> dict:
@@ -38,11 +41,22 @@ def parse_vdf(text: str) -> dict:
     return root
 
 
-def read_vdf(path: Path) -> dict:
+def cached(path: Path, parse) -> dict:
+    """Parses a file, or reuses the last result if the file hasn't changed since."""
     try:
-        return parse_vdf(path.read_text(encoding="utf-8", errors="replace"))
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if _cache.get(path, (None,))[0] != stamp:
+            _cache[path] = stamp, parse(path.read_bytes())
+        return _cache[path][1]
     except OSError:
         return {}
+    except (ValueError, struct.error):
+        return _cache.get(path, (None, {}))[1]  # Steam may be in the middle of writing it
+
+
+def read_vdf(path: Path) -> dict:
+    return cached(path, lambda data: parse_vdf(data.decode("utf-8", "replace")))
 
 
 def dig(node, *keys):
@@ -77,62 +91,28 @@ def parse_binary_vdf(data: bytes, pos: int = 0) -> tuple[dict, int]:
     return node, pos
 
 
-def parse_protobuf(data: bytes) -> dict[int, list]:
-    """Returns {field number: [values]}. Nested messages stay as bytes."""
-    def varint(pos):
-        value = shift = 0
-        while True:
-            byte = data[pos]
-            value |= (byte & 0x7F) << shift
-            pos, shift = pos + 1, shift + 7
-            if byte < 0x80:
-                return value, pos
-
-    fields, pos = {}, 0
-    while pos < len(data):
-        tag, pos = varint(pos)
-        kind = tag & 7
-        if kind == 0:
-            value, pos = varint(pos)
-        elif kind in (1, 5):
-            size = 8 if kind == 1 else 4
-            value, pos = int.from_bytes(data[pos:pos + size], "little"), pos + size
-        elif kind == 2:
-            size, pos = varint(pos)
-            value, pos = data[pos:pos + size], pos + size
-        else:
-            raise ValueError(f"unknown wire type {kind}")
-        fields.setdefault(tag >> 3, []).append(value)
-    return fields
-
-
 @dataclass
 class Item:
     kind: str  # "screenshot" or "clip"
     path: Path
     game_id: str
-    taken: datetime | None = None
-    game: str = ""
-    note: str = ""
+    taken: datetime
+    game: str
+    note: str = ""  # why the date didn't come from screenshots.vdf
+    warning: str = ""
 
     @property
     def filename(self) -> str:
         """The name in Immich, which is also the ID that later runs match on."""
-        if self.kind == "screenshot":
-            return f"steam_{self.game_id}_{self.path.name}"
-        _, date, time = CLIP.match(self.path.name).groups()
-        return f"steam_{self.game_id}_{date}_{time}.mp4"
+        name = f"{self.game_id}_{self.path.name}" if self.kind == "screenshot" \
+            else self.path.name.removeprefix("clip_") + ".mp4"
+        return "steam_" + re.sub(r'[\x00-\x1f"\\/]', "_", name)
 
-
-@dataclass
-class ClipFacts:
-    """What a clip's own metadata says, to compare with the time in its folder name."""
-    stamp: str
-    changed: float  # newest change to any file in the folder
-    start: float | None = None
-    end: float | None = None
-    length: float | None = None
-    parts: list[str] = field(default_factory=list)
+    def fingerprint(self) -> tuple:
+        """Changes for as long as Steam is still writing the item."""
+        files = [self.path] if self.path.is_file() else [p for p in self.path.rglob("*") if p.is_file()]
+        stats = [p.stat() for p in files]
+        return len(stats), sum(s.st_size for s in stats), max((s.st_mtime_ns for s in stats), default=0)
 
 
 def as_utc(stamp: str) -> datetime:
@@ -151,34 +131,6 @@ def find_steam(home: Path) -> Path | None:
     return None
 
 
-def accounts(steam: Path) -> list[str]:
-    """The IDs of every Steam account that has been used on this device."""
-    return sorted(p.name for p in (steam / "userdata").iterdir()
-                  if p.is_dir() and p.name.isdigit() and p.name != "0")
-
-
-def current_account(steam: Path) -> tuple[str | None, str]:
-    """Returns (the account ID that was signed in last, how that was worked out)."""
-    known = accounts(steam)
-    users = {str(int(steam_id) - STEAM_ID_BASE): user
-             for steam_id, user in dig(read_vdf(steam / "config/loginusers.vdf"), "users").items()
-             if steam_id.isdigit() and isinstance(user, dict)}
-    for account, user in users.items():
-        if user.get("mostrecent") == "1" and account in known:
-            return account, "marked as most recent in loginusers.vdf"
-    if len(known) == 1:
-        return known[0], "the only account on this device"
-
-    def last_used(account):
-        try:
-            return (steam / "userdata" / account / "config/localconfig.vdf").stat().st_mtime
-        except OSError:
-            return 0
-    if known and last_used(newest := max(known, key=last_used)):
-        return newest, "its settings changed last"
-    return None, ""
-
-
 class Library:
     """One Steam account's screenshots and clips."""
 
@@ -188,14 +140,12 @@ class Library:
         self.shots_vdf = next((v for k, v in read_vdf(self.user / "760/screenshots.vdf").items()
                                if k == "screenshots"), {})
         self.shortcuts = self.read_shortcuts()
+        self.names: dict[str, str] = {}
         self.recording_settings = self.read_recording_settings()
 
     def read_shortcuts(self) -> dict[int, str]:
         """{32-bit app ID: name} for the games added to Steam by hand."""
-        try:
-            data, _ = parse_binary_vdf((self.user / "config/shortcuts.vdf").read_bytes())
-        except (OSError, ValueError, struct.error):
-            return {}
+        data = cached(self.user / "config/shortcuts.vdf", lambda data: parse_binary_vdf(data)[0])
         return {s["appid"]: s.get("appname", "") for s in dig(data, "shortcuts").values()
                 if isinstance(s, dict) and s.get("appid")}
 
@@ -230,6 +180,11 @@ class Library:
         return "a Steam app ID", ""
 
     def game_name(self, game_id: str) -> str:
+        if game_id not in self.names:
+            self.names[game_id] = self.look_up_name(game_id)
+        return self.names[game_id]
+
+    def look_up_name(self, game_id: str) -> str:
         if name := self.id_form(game_id)[1]:
             return name
         names = dig(self.shots_vdf, "shortcutnames")
@@ -243,7 +198,7 @@ class Library:
             manifest = read_vdf(folder / f"appmanifest_{game_id}.acf")
             if name := dig(manifest, "appstate").get("name"):
                 return name
-        return f"Steam app {game_id}"
+        return appinfo.name(self.steam / "appcache/appinfo.vdf", int(game_id)) or f"Steam app {game_id}"
 
     def creation_times(self) -> dict[str, int]:
         """{"<game>/screenshots/<file>": Unix time} from screenshots.vdf."""
@@ -256,68 +211,63 @@ class Library:
         return times
 
     def screenshots(self) -> list[Item]:
+        """Newest first. Anything Steam lists or that looks like a picture is included."""
         times, items = self.creation_times(), []
         remote = self.user / "760/remote"
+        stereo = {shot["vrfilename"] for group in self.shots_vdf.values() if isinstance(group, dict)
+                  for shot in group.values() if isinstance(shot, dict) and shot.get("vrfilename")}
         for path in remote.glob("*/screenshots/*"):
-            if not (m := SCREENSHOT.match(path.name)) or not path.parts[-3].isdigit():
+            name, game_id = path.relative_to(remote).as_posix(), path.parts[-3]
+            if not game_id.isdigit() or path.suffix.lower() not in IMAGES or name in stereo or not path.is_file():
                 continue
-            created = times.get(path.relative_to(remote).as_posix())
+            warning, created = "", times.get(name)
             note = "" if created else "no creation time" if created == 0 else "not in screenshots.vdf"
-            taken = datetime.fromtimestamp(created).astimezone() if created else as_local(m[1])
-            items.append(Item("screenshot", path, path.parts[-3], taken, note=note))
+            if created:
+                taken = datetime.fromtimestamp(created).astimezone()
+            elif not (taken := self.date_in_name(path.name)):
+                taken = datetime.fromtimestamp(int(path.stat().st_mtime)).astimezone()
+                warning = "Steam has no date for this screenshot, so its file date was used. It may be wrong."
+            items.append(Item("screenshot", path, game_id, taken, self.game_name(game_id), note, warning))
         return sorted(items, key=lambda i: i.taken, reverse=True)
 
+    @staticmethod
+    def date_in_name(name: str) -> datetime | None:
+        try:
+            return as_local(SCREENSHOT.match(name)[1])
+        except (TypeError, ValueError):
+            return None
+
     def clips(self) -> list[Item]:
-        """Newest first. The date is left for the caller, who has to pick the clock."""
-        folder = self.recording_folder()[0] / "clips"
-        items = [Item("clip", path, m[1]) for path in folder.glob("clip_*")
-                 if (m := CLIP.match(path.name)) and any(path.glob("video/*/session.mpd"))]
-        return sorted(items, key=lambda i: CLIP.match(i.path.name).group(2, 3), reverse=True)
+        """Newest first. The time in a folder's name is UTC, and is when the clip was saved."""
+        items = []
+        for path in (self.recording_folder()[0] / "clips").glob("clip_*"):
+            if not (m := CLIP.match(path.name)) or not is_complete(path):
+                continue
+            try:
+                taken = as_utc(m[2] + m[3]).astimezone()
+            except ValueError:
+                continue
+            items.append(Item("clip", path, m[1], taken, self.game_name(m[1])))
+        return sorted(items, key=lambda i: i.taken, reverse=True)
 
     def skipped(self) -> list[str]:
         """What screenshots() and clips() leave out, so that nothing is dropped silently."""
         folder = self.recording_folder()[0]
         clips = {c.path for c in self.clips()}
         shots = {s.path for s in self.screenshots()}
-        notes = [f"clip folder {p.name}: " + ("no session.mpd" if CLIP.match(p.name) else "unknown name")
+        notes = [f"clip folder {p.name}: " + ("unfinished" if CLIP.match(p.name) else "unknown name")
                  for p in sorted(folder.glob("clips/*")) if p.is_dir() and p not in clips]
-        notes += [f"screenshot file {p.name}: unknown name or type"
+        notes += [f"screenshot file {p.name}: not a picture type Immich takes"
                   for p in sorted(self.user.glob("760/remote/*/screenshots/*")) if p.is_file() and p not in shots]
         if unsaved := sum(p.is_dir() for p in folder.glob("video/*")):
             notes.append(f"{unsaved} background or manual recordings that weren't saved as clips (out of scope)")
         return notes
 
 
-def clip_facts(clip: Path) -> ClipFacts:
-    _, date, time = CLIP.match(clip.name).groups()
-    facts = ClipFacts(date + time, max(p.stat().st_mtime for p in clip.rglob("*") if p.is_file()),
-                      parts=[s.parent.name for s in sessions(clip)])
-    try:
-        # Field numbers were worked out by other projects, so treat every one as optional.
-        top = parse_protobuf((clip / "clip.pb").read_bytes())
-        session = parse_protobuf(top[1][0])
-        facts.length = session[4][0] / 1000
-        facts.start = session[3][0] + top.get(2, [0])[0] / 1000
-        facts.end = facts.start + facts.length
-        if not 1.6e9 < facts.start < 4e9:
-            facts.start = facts.end = None
-    except (OSError, KeyError, IndexError, TypeError, ValueError):
-        pass
-    return facts
-
-
-def timeline_clock(clip: Path) -> list[tuple[str, int]]:
-    """[(time in a timeline's filename, the Unix time inside it)], which shows Steam's clock."""
-    found = []
-    for path in clip.glob("timelines/*.json"):
-        m = re.search(r"_(?:\d+?)?(\d{8})_(\d{6})\.json$", path.name)
-        try:
-            data = {k.lower().replace("_", ""): v for k, v in json.loads(path.read_text()).items()}
-            if m:
-                found.append((m[1] + m[2], int(data["daterecorded"])))
-        except (OSError, ValueError, KeyError, AttributeError):
-            continue
-    return found
+def is_complete(clip: Path) -> bool:
+    """Whether every recording session in a clip has its index file, which Steam writes last."""
+    parts = [p for p in clip.glob("video/*") if p.is_dir()]
+    return bool(parts) and all((p / "session.mpd").is_file() for p in parts)
 
 
 def sessions(clip: Path) -> list[Path]:
@@ -325,25 +275,47 @@ def sessions(clip: Path) -> list[Path]:
     return sorted(clip.glob("video/*/session.mpd"), key=lambda p: p.parent.name.split("_")[-2:])
 
 
+def is_whole(piece: Path) -> bool:
+    """Whether an MP4 piece is as long as its own headers say, so wasn't cut off."""
+    size, pos = piece.stat().st_size, 0
+    with piece.open("rb") as file:
+        while pos < size:
+            file.seek(pos)
+            header = file.read(16)
+            length = int.from_bytes(header[:4], "big")
+            if length == 1:
+                length = int.from_bytes(header[8:16], "big")
+            if length < 8:
+                return False
+            pos += length
+    return size > 0 and pos == size
+
+
 def stream_files(session: Path) -> list[list[Path]]:
-    """Each stream's init file and chunks in numeric order. Raises if a chunk is missing."""
-    streams = []
+    """Each stream's init file and pieces in numeric order. Raises ValueError if any are damaged."""
+    streams, ends = [], []
     for init in sorted(session.parent.glob("init-stream*.m4s")):
         number = init.stem.removeprefix("init-stream")
-        chunks = sorted((int(p.stem.rsplit("-", 1)[1]), p)
+        pieces = sorted((int(p.stem.rsplit("-", 1)[1]), p)
                         for p in session.parent.glob(f"chunk-stream{number}-*.m4s"))
-        numbers = [n for n, _ in chunks]
+        numbers = [n for n, _ in pieces]
         if not numbers or numbers != list(range(numbers[0], numbers[0] + len(numbers))):
-            raise ValueError(f"{session.parent.name} has missing pieces in stream {number}")
-        streams.append([init, *(p for _, p in chunks)])
-    if not streams:
-        raise ValueError(f"{session.parent.name} has no streams")
+            raise ValueError("part of the recording is missing")
+        files = [init, *(p for _, p in pieces)]
+        if not all(map(is_whole, files)):
+            raise ValueError("part of the recording is cut off")
+        streams.append(files)
+        ends.append(numbers[-1])
+    if not streams or max(ends) - min(ends) > 1:
+        raise ValueError("part of the recording is missing")
     return streams
 
 
-def join_stream(files: list[Path], target: Path):
+def join_stream(files: list[Path], target: Path, check=lambda: None):
+    """Calls `check` as it goes, which can raise to stop early."""
     with target.open("xb") as output:
         for path in files:
+            check()
             with path.open("rb") as source:
                 while block := source.read(1024 * 1024):
                     output.write(block)

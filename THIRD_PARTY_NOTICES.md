@@ -1,6 +1,6 @@
 # Third-party notices
 
-Parts of `proof/steam.py` are adapted from [DeckClip](https://github.com/lreyes9065/deck-clip):
+Parts of `py_modules/immichdeck/steam.py` and `py_modules/immichdeck/appinfo.py` are adapted from [DeckClip](https://github.com/lreyes9065/deck-clip):
 
 ```
 MIT License
