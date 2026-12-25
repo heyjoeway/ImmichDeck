@@ -35,6 +35,8 @@ class FakeSteam:
         self.user.mkdir(parents=True, exist_ok=True)
         self.write("config/shortcuts.vdf", b"\0shortcuts\0\0" + b"0\0" + b"\x02appid\0" + struct.pack("<I", SHORTCUT)
                    + b"\x01AppName\0Fate/stay & <night>\0" + b"\x08\x08\x08")
+        self.write(self.root / "config/loginusers.vdf",
+                   f'"users" {{ "{STEAM_ID}" {{ "PersonaName" "Player One" }} "{OTHER_STEAM_ID}" {{ "PersonaName" "Player Two" }} }}')
         self.write(self.root / "steamapps/libraryfolders.vdf", f'"libraryfolders" {{ "0" {{ "path" "{self.root}" }} }}')
         self.write(self.root / "steamapps/appmanifest_570.acf", '"AppState" { "appid" "570" "name" "Dota 2" }')
 

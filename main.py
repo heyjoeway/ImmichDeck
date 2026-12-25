@@ -54,6 +54,9 @@ class Plugin:
     async def get_items(self) -> list[dict]:
         return self.engine.active().list_items()
 
+    async def get_thumbnail(self, key: str) -> str:
+        return await self.engine.thumbnail(key)
+
     async def refresh(self):
         await self.engine.refresh()
 

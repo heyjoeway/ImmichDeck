@@ -1,0 +1,11 @@
+{
+  "name": "ImmichDeck",
+  "author": "heyjoeway, Claude",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["screenshots", "clips", "immich", "backup", "ai"],
+    "description": "Imports Steam screenshots and clips into Immich.",
+    "image": ""
+  }
+}

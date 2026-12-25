@@ -92,7 +92,7 @@ class Account:
     # --- Reading Steam
 
     def scan(self) -> bool:
-        """Looks for new items. Returns whether there were any.
+        """Looks for new items. Returns whether anything changed.
 
         An item counts once it's the same in two scans a few seconds apart, so nothing
         half-written is used.
@@ -118,6 +118,7 @@ class Account:
                 unfinished[key] = fingerprint, since
         with self.lock:
             added = ready.keys() - self.items.keys()
+            changed = ready.keys() != self.items.keys() or unfinished.keys() != self.unfinished.keys()
             self.items, self.unfinished = ready, unfinished
             for key in added & self.found.keys():
                 self.match(key, self.found[key])
@@ -126,7 +127,7 @@ class Account:
             if gone:
                 self.queue = [k for k in self.queue if k not in gone]
                 self.save_history()
-        return bool(added)
+        return changed
 
     # --- Comparing with Immich
 

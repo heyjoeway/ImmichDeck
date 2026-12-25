@@ -7,11 +7,12 @@ import shutil
 import tempfile
 import unittest
 import unittest.mock
+from base64 import b64decode, b64encode
 from pathlib import Path
 
 from immichdeck.account import FAILED, IMPORTED, NEW, REMOVED, SKIPPED, TRASHED
 from immichdeck.engine import Engine
-from immichdeck.immich import ImmichError
+from immichdeck.immich import PERMISSIONS, ImmichError
 
 from .fake_immich import FakeImmich
 from .fake_steam import ACCOUNT, OTHER, OTHER_STEAM_ID, STEAM_ID, FakeSteam
@@ -98,7 +99,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         await self.engine.set_steam(STEAM_ID, False)
         server = await self.engine.check_server(self.immich.address)
         self.assertEqual(server, {"server": self.immich.base, "version": "3.4.3", "tested": True,
-                                  "encrypted": False, "passwordLogin": True})
+                                  "encrypted": False, "passwordLogin": True, "permissions": PERMISSIONS})
         await self.engine.sign_in(server["server"], "me@example.com", "secret password")
         await self.settle()
         self.assertEqual([a["name"] for a in await self.engine.get_albums()], ["Games"])
@@ -113,6 +114,18 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.statuses(), {shot: IMPORTED, there: IMPORTED})
         self.assertEqual(self.immich.album_list[album["id"]]["assets"], [self.immich.named(shot)["id"]])
         self.assertEqual([k["name"] for k in self.immich.keys.values()], ["ImmichDeck deck"])
+
+    async def test_wizard_can_tell_when_the_first_scan_has_settled(self):
+        self.steam.screenshot()
+        await self.engine.set_steam(STEAM_ID, False)
+        await self.engine.use_key(self.immich.base, self.immich.key())
+        await self.engine.step()
+        self.assertEqual((self.engine.state()["settling"], self.engine.state()["counts"][NEW]), (1, 0))
+        self.time += 5
+        events = len(self.events)
+        await self.engine.step()
+        self.assertEqual((self.engine.state()["settling"], self.engine.state()["counts"][NEW]), (0, 1))
+        self.assertGreater(len(self.events), events)  # the interface hears about it
 
     async def test_declining_existing_items_skips_them(self):
         old = self.steam.screenshot()
@@ -466,6 +479,32 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
             await self.set_up("on", import_existing=True)
         self.assertEqual(self.statuses(), {shot: IMPORTED, clip: FAILED})
         self.assertIn("ffmpeg isn't installed", self.item(clip)["error"])
+
+    async def test_state_names_the_account_and_the_last_result(self):
+        self.steam.screenshot()
+        await self.set_up("on", import_existing=True)
+        state = self.engine.state()
+        self.assertEqual(state["name"], "Player One")
+        self.assertEqual(state["last"], {"game": "Dota 2", "kind": "screenshot", "status": IMPORTED, "error": ""})
+        await self.engine.set_steam(OTHER_STEAM_ID, False)
+        self.assertEqual((self.engine.state()["name"], self.engine.state()["last"]), ("Player Two", None))
+
+    async def test_thumbnails(self):
+        shot = self.steam.screenshot()
+        await self.set_up()
+        self.assertEqual(await self.engine.thumbnail(shot), "data:image/jpeg;base64," + b64encode(b"small").decode())
+        self.assertEqual(await self.engine.thumbnail("../../settings.json"), "")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg isn't installed")
+    async def test_clip_thumbnails(self):
+        made, damaged = self.steam.clip(), self.steam.clip("20261120_040000")
+        next(self.steam.user.rglob("clip_570_20261120_040000/**/init-stream0.m4s")).write_bytes(b"x")
+        self.steam.write(f"{self.steam.user}/gamerecordings/clips/clip_570_20261120_033846/thumbnail.jpg", "Steam's own")
+        await self.set_up()
+        self.assertEqual(await self.engine.thumbnail(made), "data:image/jpeg;base64," + b64encode(b"Steam's own").decode())
+        next(self.steam.user.rglob("thumbnail.jpg")).unlink()
+        self.assertTrue(b64decode((await self.engine.thumbnail(made)).split(",")[1]).startswith(b"\xff\xd8"))
+        self.assertEqual(await self.engine.thumbnail(damaged), "")
 
     async def test_steams_files_never_change(self):
         self.steam.screenshot()

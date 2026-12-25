@@ -1,16 +1,30 @@
 # ImmichDeck
 
-A Decky plugin that will import Steam screenshots and saved clips into
+A Decky plugin that imports Steam screenshots and saved clips into
 [Immich](https://immich.app), with the date they have in Steam and no duplicates.
 
-It can't be installed yet. The backend is done (scanning, statuses, history, queue and
-retries), but there's no interface to control it. A proof script imports one screenshot and
-one clip.
+There's no release yet, so it has to be built. It's being built and tested on a Bazzite desktop, and
+it targets Immich 3. SteamOS and handhelds may work, but are untested.
+
+## Building
+
+This needs Node and pnpm, and makes `out/immichdeck.zip`:
+
+```bash
+./build-zip.sh
+```
+
+In Decky's settings, turn on Developer mode, then use Install Plugin from ZIP File in the
+Developer section. Open ImmichDeck in the Quick Access menu and choose Set up.
+
+Your password is used once to create an Immich API key that can't delete anything. It isn't
+saved or logged. Clips need ffmpeg, but screenshots don't.
 
 ## The code
 
 | File | What it does |
 | --- | --- |
+| `src/` | The interface: `Wizard.tsx`, `Panel.tsx`, `Selector.tsx` and `Albums.tsx` |
 | `main.py` | What the interface can call |
 | `py_modules/immichdeck/engine.py` | The worker: scans, checks Immich and imports, one thing at a time |
 | `py_modules/immichdeck/account.py` | One Steam account's setup, history and import rules |

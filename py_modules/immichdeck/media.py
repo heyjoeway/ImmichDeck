@@ -54,17 +54,17 @@ def sidecar(item: steam.Item) -> str:
 """
 
 
-def ffmpeg(arguments: list, check):
+def ffmpeg(arguments: list, check=lambda: None) -> bytes:
     # Decky points this at its own bundled libraries, which the system's ffmpeg can't use.
     env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
     if original := env.get("LD_LIBRARY_PATH_ORIG"):
         env["LD_LIBRARY_PATH"] = original
     command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *map(str, arguments)]
-    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env) as process:
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as process:
         try:
             while True:
                 try:
-                    _, errors = process.communicate(timeout=0.5)
+                    output, errors = process.communicate(timeout=0.5)
                     break
                 except subprocess.TimeoutExpired:
                     check()
@@ -73,6 +73,22 @@ def ffmpeg(arguments: list, check):
             raise
     if process.returncode:
         raise MediaError(f"ffmpeg couldn't read the clip: {errors.decode(errors='replace').strip()[-300:]}")
+    return output
+
+
+def thumbnail(item: steam.Item) -> bytes:
+    """A small JPEG for the selector, or nothing. Uses Steam's own where there is one."""
+    ready = item.path / "thumbnail.jpg" if item.kind == "clip" else item.path.parent / "thumbnails" / item.path.name
+    try:
+        if ready.suffix.lower() in (".jpg", ".jpeg") and ready.is_file():
+            return ready.read_bytes()
+        source = item.path
+        if item.kind == "clip":
+            # The start of the picture stream is enough to get its first frame.
+            source = "concat:" + "|".join(map(str, steam.stream_files(steam.sessions(item.path)[0])[0][:2]))
+        return ffmpeg(["-i", source, "-frames:v", "1", "-vf", "scale=320:-2", "-f", "mjpeg", "-"])
+    except (OSError, ValueError, IndexError, MediaError):
+        return b""
 
 
 def make_mp4(item: steam.Item, folder: Path, check=lambda: None) -> Path:

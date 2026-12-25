@@ -1,14 +1,15 @@
 """The worker that scans, refreshes and imports, one thing at a time, for the active account."""
 import asyncio
+import base64
 import re
 import shutil
 import threading
 import time
 from pathlib import Path
 
-from . import steam
+from . import media, steam
 from .account import MODES, Account
-from .immich import TESTED_MAJOR, Immich, ImmichError, KeyProblem, Unreachable
+from .immich import PERMISSIONS, TESTED_MAJOR, Immich, ImmichError, KeyProblem, Unreachable
 from .media import Stopped
 
 SCAN_SECONDS = 5
@@ -26,6 +27,9 @@ class Engine:
         self.current: Account | None = None
         self.game_running = True  # until the interface says otherwise
         self.activity: dict | None = None
+        self.last: dict[str, dict] = {}  # {account ID: how the last import went}
+        self.names: dict[str, str] = {}  # {account ID: the name that Steam shows}
+        self.thumbnails = asyncio.Semaphore(3)
         self.problems: dict[str, dict] = {}  # {account ID: {kind, message, tries, retry_at, notified}}
         self.refresh_wanted = False
         self.wake, self.stopping = asyncio.Event(), threading.Event()
@@ -102,6 +106,8 @@ class Engine:
             await self.changed()
             await asyncio.to_thread(account.import_item, key, progress)
             record = account.history.get(key, {})
+            self.last[account.id] = {"game": item.game, "kind": item.kind, "status": account.status(key),
+                                     "error": record.get("error", "")}
             self.log.info(f"{key}: {account.status(key)}" + (f", {record['error']}" if record.get("error") else ""))
         finally:
             self.activity = None
@@ -142,10 +148,11 @@ class Engine:
         # After an account switch, the last import may still be finishing for the other account.
         activity = self.activity if self.activity and self.activity["account"] == account.id else None
         return {
-            "account": account.id, "signedIn": account.signed_in, "ready": account.settings["ready"],
+            "account": account.id, "name": self.names[account.id], "signedIn": account.signed_in, "ready": account.settings["ready"],
             "server": account.settings["server"], "albums": account.settings["albums"],
-            "auto": account.settings["auto"], "checked": account.refreshed is not None,
+            "auto": account.settings["auto"], "checked": account.refreshed is not None, "settling": len(account.unfinished),
             "counts": account.counts(), "queued": len(account.queue), "activity": activity,
+            "last": self.last.get(account.id),
             "problem": {k: problem[k] for k in ("kind", "message")} if problem else None,
             "warnings": [f"The album {name} is no longer in Immich or can't be added to."
                          for name in account.albums_missing]
@@ -173,6 +180,7 @@ class Engine:
                 raise ImmichError("Steam's folder wasn't found.")
             if account_id not in self.accounts:
                 self.accounts[account_id] = Account(folder, account_id, self.data / account_id, self.temp, self.now)
+            self.names[account_id] = steam.account_name(folder, account_id)
             self.current = self.accounts[account_id]
             self.refresh_wanted = True
         self.wake.set()
@@ -183,7 +191,7 @@ class Engine:
         features = await asyncio.to_thread(client.call, "GET", "/server/features")
         return {"server": client.base, "version": "{major}.{minor}.{patch}".format(**version),
                 "tested": version["major"] == TESTED_MAJOR, "encrypted": client.base.startswith("https://"),
-                "passwordLogin": features["passwordLogin"]}
+                "passwordLogin": features["passwordLogin"], "permissions": PERMISSIONS}
 
     async def sign_in(self, server: str, email: str, password: str):
         """`server` is the address that check_server returned."""
@@ -235,6 +243,15 @@ class Engine:
         self.wake.set()
         await self.changed()
         return count
+
+    async def thumbnail(self, key: str) -> str:
+        """A picture for the selector as a data URL, or an empty string."""
+        item = self.active().items.get(key)
+        if not item:
+            return ""
+        async with self.thumbnails:
+            picture = await asyncio.to_thread(media.thumbnail, item)
+        return "data:image/jpeg;base64," + base64.b64encode(picture).decode() if picture else ""
 
     async def refresh(self):
         self.refresh_wanted = True

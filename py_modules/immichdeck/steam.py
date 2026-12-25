@@ -131,6 +131,12 @@ def find_steam(home: Path) -> Path | None:
     return None
 
 
+def account_name(steam: Path, account: str) -> str:
+    """The name that Steam shows for an account, or an empty string."""
+    users = dig(read_vdf(steam / "config/loginusers.vdf"), "users")
+    return dig(users, str(int(account) + STEAM_ID_BASE)).get("personaname", "")
+
+
 class Library:
     """One Steam account's screenshots and clips."""
 
