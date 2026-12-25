@@ -1,13 +1,15 @@
-import { DialogButton, Navigation, ToggleField } from "@decky/ui";
-import { useEffect, useState } from "react";
+import { Focusable, Navigation } from "@decky/ui";
+import { ReactNode, useEffect, useState } from "react";
 import { Album, getAlbums, messageOf, setAlbums, useBackendState } from "./backend";
-import { Note, Page, Problem } from "./Page";
+import { Card } from "./Card";
+import { Button, Content, Note, Page, Problem } from "./Page";
 import { plural } from "./text";
 
-/** Lets someone pick any number of albums, then saves them. */
-export function AlbumPicker({ chosen, button, onDone }: { chosen: Album[]; button: string; onDone: () => void }) {
+/** Lets someone pick any number of albums, then saves them. `picked` has album IDs. */
+export function AlbumPicker({ picked, onPick, button, back, onDone }: {
+  picked: string[]; onPick: (ids: string[]) => void; button: string; back?: ReactNode; onDone: () => void;
+}) {
   const [albums, setList] = useState<Album[]>();
-  const [picked, setPicked] = useState(new Set(chosen.map((a) => a.id)));
   const [error, setError] = useState("");
   const load = () => {
     setError("");
@@ -15,35 +17,38 @@ export function AlbumPicker({ chosen, button, onDone }: { chosen: Album[]; butto
   };
   useEffect(load, []);
 
-  const toggle = (id: string, on: boolean) => setPicked((old) => {
-    const next = new Set(old);
-    on ? next.add(id) : next.delete(id);
-    return next;
-  });
-  const save = () => setAlbums(albums!.filter((a) => picked.has(a.id)).map(({ id, name }) => ({ id, name })))
-    .then(onDone).catch((e) => setError(messageOf(e)));
+  const chosen = albums?.filter((a) => picked.includes(a.id)) ?? [];
+  const toggle = (id: string) => onPick(picked.includes(id) ? picked.filter((p) => p !== id) : [...picked, id]);
+  const save = () => {
+    if (!albums) return error ? load() : undefined;
+    setAlbums(chosen.map(({ id, name }) => ({ id, name }))).then(onDone).catch((e) => setError(messageOf(e)));
+  };
+  const label = albums ? button : error ? "Try again" : "Loading…";
 
   return (
-    <>
-      <Note>New imports are added to every album you turn on. Leave them all off to use none.</Note>
+    <Content onSecondaryButton={save} onSecondaryActionDescription={label}
+      info={albums && `${plural(chosen.length, "album")} selected`}
+      footer={<>{back}<Button onClick={save}>{label}</Button></>}>
+      <Note>New imports are added to every album you select. Select none if you don't want to use albums.</Note>
       <Problem>{error}</Problem>
-      {albums?.map((album) => (
-        <ToggleField key={album.id} label={album.name} description={plural(album.count ?? 0, "item")}
-          checked={picked.has(album.id)} onChange={(on) => toggle(album.id, on)} />
-      ))}
       {albums?.length === 0 && <Note>There are no albums in Immich yet. You can create one there and choose it later.</Note>}
-      {!albums && !error && <Note>Loading albums…</Note>}
-      {albums ? <DialogButton onClick={save}>{button}</DialogButton>
-        : error && <DialogButton onClick={load}>Try again</DialogButton>}
-    </>
+      <Focusable flow-children="grid" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: 12 }}>
+        {albums?.map((album) => (
+          <Card key={album.id} title={album.name} picked={picked.includes(album.id)} onPick={() => toggle(album.id)}>
+            {plural(album.count ?? 0, "item")}
+          </Card>
+        ))}
+      </Focusable>
+    </Content>
   );
 }
 
 export function AlbumsPage() {
   const state = useBackendState();
-  return (
-    <Page title="Albums">
-      {state?.signedIn && <AlbumPicker key={state.account} chosen={state.albums} button="Save" onDone={() => Navigation.NavigateBack()} />}
-    </Page>
-  );
+  return <Page title="Albums">{state?.signedIn && <SavedAlbums key={state.account} chosen={state.albums} />}</Page>;
+}
+
+function SavedAlbums({ chosen }: { chosen: Album[] }) {
+  const [picked, setPicked] = useState(chosen.map((a) => a.id));
+  return <AlbumPicker picked={picked} onPick={setPicked} button="Save" onDone={() => Navigation.NavigateBack()} />;
 }

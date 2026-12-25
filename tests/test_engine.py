@@ -61,7 +61,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         await self.engine.set_albums(list(albums))
         await self.engine.set_auto(auto)
-        await self.engine.finish_setup(import_existing)
+        await self.engine.finish_setup(list(self.statuses()) if import_existing else [])
         await self.settle()
 
     def statuses(self) -> dict:
@@ -109,7 +109,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         state = self.engine.state()
         self.assertEqual((state["counts"][NEW], state["counts"][IMPORTED], state["ready"]), (1, 1, False))
         self.assertEqual(self.immich.uploads(), 0)  # nothing before the last step is answered
-        await self.engine.finish_setup(True)
+        await self.engine.finish_setup([shot])
         await self.settle()
         self.assertEqual(self.statuses(), {shot: IMPORTED, there: IMPORTED})
         self.assertEqual(self.immich.album_list[album["id"]]["assets"], [self.immich.named(shot)["id"]])
@@ -126,6 +126,19 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         await self.engine.step()
         self.assertEqual((self.engine.state()["settling"], self.engine.state()["counts"][NEW]), (0, 1))
         self.assertGreater(len(self.events), events)  # the interface hears about it
+
+    async def test_finishing_setup_imports_only_what_was_picked(self):
+        picked, other = self.steam.screenshot(), self.steam.screenshot("20260101000000_1.jpg")
+        trashed = self.steam.screenshot("20260102000000_1.jpg")
+        self.immich.add(trashed, trashed=True)
+        await self.engine.set_steam(STEAM_ID, False)
+        await self.engine.use_key(self.immich.base, self.immich.key())
+        await self.settle()
+        await self.engine.set_auto("on")
+        await self.engine.finish_setup([picked, trashed, "gone.jpg"])
+        await self.settle()
+        self.assertEqual(self.statuses(), {picked: IMPORTED, other: SKIPPED, trashed: TRASHED})
+        self.assertEqual((self.immich.uploads(), self.engine.state()["queued"]), (1, 0))
 
     async def test_declining_existing_items_skips_them(self):
         old = self.steam.screenshot()

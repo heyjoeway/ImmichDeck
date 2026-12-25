@@ -3,28 +3,40 @@
 A Decky plugin that imports Steam screenshots and saved clips into
 [Immich](https://immich.app), with the date they have in Steam and no duplicates.
 
-There's no release yet, so it has to be built. It's being built and tested on a Bazzite desktop, and
-it targets Immich 3. SteamOS and handhelds may work, but are untested.
+It's being built and tested on a Bazzite desktop, and it targets Immich 3. SteamOS and handhelds
+may work, but are untested.
 
-## Building
+## Installation
 
-This needs Node and pnpm, and makes `out/immichdeck.zip`:
+1. In Decky's settings, turn on Developer Mode under General.
+2. Under Developer, enter this address in Install Plugin from URL and select Install:
 
-```bash
-./build-zip.sh
-```
+   ```
+   https://github.com/heyjoeway/ImmichDeck/releases/latest/download/immichdeck.zip
+   ```
 
-In Decky's settings, turn on Developer mode, then use Install Plugin from ZIP File in the
-Developer section. Open ImmichDeck in the Quick Access menu and choose Set up.
+3. Open ImmichDeck in the Quick Access menu and choose Set up.
+
+When there's a new version, an update button appears in the plugin's panel. Your setup is kept.
 
 Your password is used once to create an Immich API key that can't delete anything. It isn't
 saved or logged. Clips need ffmpeg, but screenshots don't.
+
+## Building
+
+Needs Node.js, pnpm and zip. Run `./build-zip.sh`, which creates `out/immichdeck.zip`.
+
+## Releasing
+
+Every push to the default branch that changes the plugin runs the tests and publishes a release
+with the next patch version. For a bigger jump, set `version` in `package.json` to the version you
+want. Changes to only the docs, tests or workflow don't publish anything.
 
 ## The code
 
 | File | What it does |
 | --- | --- |
-| `src/` | The interface: `Wizard.tsx`, `Panel.tsx`, `Selector.tsx` and `Albums.tsx` |
+| `src/` | The interface: `Wizard.tsx` is setup, `Panel.tsx` the Quick Access panel, and `ItemGrid.tsx` the grid that setup and `Selector.tsx` share |
 | `main.py` | What the interface can call |
 | `py_modules/immichdeck/engine.py` | The worker: scans, checks Immich and imports, one thing at a time |
 | `py_modules/immichdeck/account.py` | One Steam account's setup, history and import rules |

@@ -1,8 +1,10 @@
 import { ButtonItem, ConfirmModal, DropdownItem, Field, Navigation, PanelSection, PanelSectionRow, ProgressBarWithInfo, showModal } from "@decky/ui";
 import { toaster } from "@decky/api";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { version } from "../package.json";
 import { State, importMissing, importNew, messageOf, refresh, setAuto, signOut, useBackendState } from "./backend";
 import { MODES, STATUS, kindName, plural, shortAddress } from "./text";
+import { Update, findUpdate, installUpdate } from "./update";
 
 export const ROUTES = { setup: "/immichdeck/setup", select: "/immichdeck/select", albums: "/immichdeck/albums" };
 
@@ -18,8 +20,13 @@ function StatusLine({ state }: { state: State }) {
   const { activity, problem, queued, last, counts } = state;
   if (activity) {
     const part = activity.step === "upload" && activity.total ? activity.sent / activity.total * 100 : 0;
-    return <ProgressBarWithInfo label={activity.game} description={queued > 1 ? `${queued - 1} more waiting` : undefined}
-      sOperationText={`${STEP[activity.step]} ${kindName(activity.kind)}`} indeterminate={activity.step !== "upload"} nProgress={part} />;
+    return (
+      <>
+        <Field label={activity.game} bottomSeparator="none" />
+        <ProgressBarWithInfo layout="below" description={queued > 1 ? `${queued - 1} more waiting` : undefined}
+          sOperationText={`${STEP[activity.step]} ${kindName(activity.kind)}`} indeterminate={activity.step !== "upload"} nProgress={part} />
+      </>
+    );
   }
   if (problem) return <Field label="Imports are on hold" description={problem.message} />;
   if (!state.checked) return <Field label="Checking Immich…" />;
@@ -28,7 +35,23 @@ function StatusLine({ state }: { state: State }) {
   return <Field label={counts.new ? `${plural(counts.new, "new item")}` : "Nothing new to import"} />;
 }
 
+/** The installed version, and a button when there's a newer one. */
+function VersionLine() {
+  const [update, setUpdate] = useState<Update>();
+  useEffect(() => { findUpdate().then(setUpdate).catch((e) => console.warn("[ImmichDeck] Update check failed:", messageOf(e))); }, []);
+  return update ? (
+    <PanelSectionRow>
+      <ButtonItem layout="below" description={`Version ${version} is installed`}
+        onClick={() => installUpdate(update).catch(showError)}>Update to {update.version}</ButtonItem>
+    </PanelSectionRow>
+  ) : <PanelSectionRow><Field label="Version" description={version} /></PanelSectionRow>;
+}
+
 export function Panel() {
+  return <><MainPanel /><PanelSection><VersionLine /></PanelSection></>;
+}
+
+function MainPanel() {
   const state = useBackendState();
   const ready = !!state?.signedIn && state.ready;
   // Opening the panel looks for changes in Immich, and tries again if imports are on hold.
@@ -68,7 +91,7 @@ export function Panel() {
             onClick={() => importNew().catch(showError)}>Import new ({fresh})</ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow>
-          <ButtonItem layout="below" disabled={!missing} description="Also skipped, or removed from Immich"
+          <ButtonItem layout="below" disabled={!missing} description="Also ignored, or removed from Immich"
             onClick={() => importMissing().catch(showError)}>Import missing ({missing})</ButtonItem>
         </PanelSectionRow>
         <PanelSectionRow><ButtonItem layout="below" onClick={() => open(ROUTES.select)}>Choose items</ButtonItem></PanelSectionRow>

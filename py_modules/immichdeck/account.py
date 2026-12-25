@@ -77,16 +77,16 @@ class Account:
     def sign_out(self):
         self.save_settings(key=None, ready=False)
 
-    def finish_setup(self, import_existing: bool):
+    def finish_setup(self, keys: list[str]):
+        """Imports these items, and marks the rest of what's there as skipped."""
         if self.refreshed is None:
             raise ImmichError("Still checking what's in Immich. Try again in a moment.")
         with self.lock:
-            existing = [k for k in [*self.items, *self.unfinished] if self.status(k) == NEW]
-            if import_existing:
-                self.enqueue(existing)
-            else:
-                self.history |= {k: {"status": SKIPPED} for k in existing}
-            self.save_history()
+            chosen = set(keys)
+            for key in [*self.items, *self.unfinished]:
+                if key not in chosen and self.status(key) in (NEW, FAILED):
+                    self.history[key] = {"status": SKIPPED}
+            self.enqueue(keys)  # this saves too
             self.save_settings(ready=True)
 
     # --- Reading Steam

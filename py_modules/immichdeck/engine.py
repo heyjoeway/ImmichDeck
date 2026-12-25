@@ -231,8 +231,8 @@ class Engine:
         self.wake.set()
         await self.changed()
 
-    async def finish_setup(self, import_existing: bool):
-        self.active().finish_setup(import_existing)
+    async def finish_setup(self, keys: list[str]):
+        self.active().finish_setup(keys)
         self.wake.set()
         await self.changed()
 

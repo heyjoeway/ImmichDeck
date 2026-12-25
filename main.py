@@ -44,8 +44,8 @@ class Plugin:
     async def set_auto(self, mode: str):
         await self.engine.set_auto(mode)
 
-    async def finish_setup(self, import_existing: bool):
-        await self.engine.finish_setup(import_existing)
+    async def finish_setup(self, keys: list[str]):
+        await self.engine.finish_setup(keys)
 
     # Panel and selector
     async def get_state(self) -> dict:

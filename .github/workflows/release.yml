@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    # Changes that don't affect the plugin don't need a release.
+    paths-ignore: ["**.md", ".github/**", ".gitignore", "tests/**", "proof/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    # Only the default branch, whatever it's called.
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
+      - run: python -m unittest
+      - name: Pick version
+        run: |
+          latest="$(gh release view --json tagName --jq .tagName || true)"
+          node .github/next-version.cjs "$latest"
+      - run: ./build-zip.sh
+      - run: pnpm exec tsc --noEmit
+      - name: Publish release
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          gh release create "$version" out/immichdeck.zip \
+            --target "$GITHUB_SHA" --title "$version" --generate-notes
